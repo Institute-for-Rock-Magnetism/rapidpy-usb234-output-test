@@ -1,0 +1,131 @@
+"""Journal USB-234 bench output holds and confirm delivery of off commands."""
+
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass
+
+from rapidpy_common.hardware_safety import HardwareSafetyError
+from rapidpy_common.startup_closeout import describe_pending
+
+
+APP_ID = "usb234_output_test"
+OFF_CONFIRMED = "Board accepted all off commands. No physical readback."
+
+
+@dataclass(frozen=True)
+class OutputResetRecord:
+    operation: dict
+    station_profile: dict
+    acknowledged_off: tuple[str, ...]
+    safe_state_confirmed: bool
+    simulated: bool = False
+    physical_readback: bool = False
+    message: str = OFF_CONFIRMED
+
+    def to_dict(self):
+        return asdict(self)
+
+
+class OutputSession:
+    def __init__(self, store, serial, channel_map, open_board, write_off):
+        self.store = store
+        self.serial = serial
+        self.channel_map = channel_map
+        self.open_board = open_board
+        self.write_off = write_off
+        self.active = None
+        self._hold = None
+
+    def _profile(self, serial):
+        return {"board_serial": serial, "channel_map": self.channel_map}
+
+    def _check_admission(self):
+        pending = describe_pending(APP_ID, self.store)
+        if pending.kind != "none":
+            raise HardwareSafetyError(pending.message)
+        if not self.serial:
+            raise HardwareSafetyError("Reopen USB-234 Output Test and select a board.")
+
+    def _begin(self, action, output):
+        plan = {
+            "helper": APP_ID, "owner_app": APP_ID, "action": action,
+            "board_serial": self.serial, "channel": list(output) if output else None,
+            "recovery_panel": "Recover now", "physical_readback": False,
+        }
+        profile = self._profile(self.serial)
+        token = self.store.begin("station_diagnostic", plan, profile)
+        return token, profile, plan
+
+    def _reset(self, daq):
+        acknowledged, errors = [], []
+        for kind, channels in self.channel_map.items():
+            for channel, _pin in channels:
+                name = f"AOUT{channel}" if kind == "analog" else f"DIO{channel}"
+                try:
+                    self.write_off(daq, kind, channel)
+                except Exception as exc:
+                    errors.append(f"{name}: {exc}")
+                else:
+                    acknowledged.append(name)
+        if errors:
+            raise HardwareSafetyError(
+                f"Off commands failed on {', '.join(errors)}. Reconnect the board and retry. No physical readback."
+            )
+        return tuple(acknowledged)
+
+    def _finish(self, token, profile, plan, acknowledged):
+        self.store.finish(token, profile, OutputResetRecord(plan, profile, acknowledged, True))
+
+    def reset_selected(self):
+        with self.store.operation_lease():
+            self._check_admission()
+            with self.open_board(self.serial) as daq:
+                record = self._begin("reset_outputs", None)
+                acknowledged = self._reset(daq)
+            self._finish(*record, acknowledged)
+
+    def hold(self, output, write):
+        with ExitStack() as lease, ExitStack() as board:
+            lease.enter_context(self.store.operation_lease())
+            self._check_admission()
+            daq = board.enter_context(self.open_board(self.serial))
+            record = self._begin("hold_output", output)
+            self._hold = (lease.pop_all(), board.pop_all(), record, daq)
+        self.active = output
+        try:
+            return write(daq)
+        except Exception as exc:
+            try:
+                self.release()
+            except Exception as release_error:
+                raise HardwareSafetyError(f"Write failed. {exc} {release_error}") from release_error
+            raise HardwareSafetyError(f"Write failed. {exc} {OFF_CONFIRMED}") from exc
+
+    def is_holding(self):
+        return self._hold is not None
+
+    def release(self):
+        lease, board, record, daq = self._hold
+        # On failure, yield the live resources and leave the saved operation
+        # pending so a retry can reconnect to the original board.
+        self._hold = None
+        self.active = None
+        with lease:
+            with board:
+                acknowledged = self._reset(daq)
+            self._finish(*record, acknowledged)
+
+    def recover(self, state):
+        with self.store.operation_lease():
+            pending = describe_pending(APP_ID, self.store)
+            current = pending.state
+            if pending.kind != "own" or current["token"] != state["token"]:
+                raise HardwareSafetyError("The unfinished operation changed. Check its status and retry.")
+            plan = current["plan"]
+            serial = plan.get("board_serial")
+            if (current["family"] != "station_diagnostic" or plan.get("helper") != APP_ID
+                    or not isinstance(serial, str) or not serial.isascii() or not serial.isalnum()
+                    or current["profile"] != self._profile(serial)):
+                raise HardwareSafetyError("The saved USB-234 board or channel map does not match this test.")
+            with self.open_board(serial) as daq:
+                acknowledged = self._reset(daq)
+            self._finish(current["token"], current["profile"], plan, acknowledged)

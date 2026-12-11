@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from rapid_main.dac import DacChannelConfig, DacCommandPlanner, execute_dac_command
+from rapid_main.dac import DacChannelConfig, DacCommandPlanner
 from rapid_main.glass_theme import TOKENS, apply_main_glass_theme, set_semantic_status
+from rapidpy_common.hardware_safety import HardwareSafetyStore, default_safety_path
 from rapidpy_common.mcc_daq import MccDaq, MccError
+from rapidpy_common.safety_ui import CloseoutGuard, LifecycleRunner, SafetyBanner
+from rapidpy_common.startup_closeout import SafetyLifecycle, describe_pending
 from rapidpy_common.ui import apply_liquid_glass_theme, load_app_icon, set_app_icon
+from .safety import APP_ID, OFF_CONFIRMED, OutputSession
 
 
 AUXPORT = 1
@@ -143,8 +147,7 @@ def _bench_dialog_lock(serial: str):
         lock.unlock()
 
 
-def show_output_test(parent: QtWidgets.QWidget | None = None, *, serial: str | None = None) -> None:
-    """Open the bench dialog in an existing QApplication."""
+def _mcc_devices():
     try:
         from mcculw import ul
         from mcculw.enums import ErrorCode, InterfaceType
@@ -156,45 +159,90 @@ def show_output_test(parent: QtWidgets.QWidget | None = None, *, serial: str | N
             device for device in ul.get_daq_device_inventory(InterfaceType.USB)
             if device.product_name == "USB-234" and device.unique_id.isascii() and device.unique_id.isalnum()
         ]
-        if not devices:
-            raise MccError("No USB-234 with a readable serial number is connected.")
+    except ul.ULError as exc:
+        raise MccError(str(exc)) from exc
+    return ul, ErrorCode.BOARDNUMINUSE, devices
 
-        if serial is None and len(devices) > 1:
-            serial, chosen = QtWidgets.QInputDialog.getItem(
-                parent, TITLE, "USB-234 serial number",
-                sorted({device.unique_id.upper() for device in devices}), editable=False,
+
+def show_output_test(parent: QtWidgets.QWidget | None = None, *, serial: str | None = None) -> None:
+    """Open the bench dialog in an existing QApplication."""
+    store = HardwareSafetyStore(default_safety_path())
+    pending = describe_pending(APP_ID, store)
+    selected = serial.strip().upper() if serial else None
+    if pending.kind == "own" and selected is None:
+        candidate = pending.state["plan"].get("board_serial")
+        if isinstance(candidate, str) and candidate.isascii() and candidate.isalnum():
+            selected = candidate
+    if pending.kind == "none":
+        _, _, devices = _mcc_devices()
+        serials = sorted({device.unique_id.upper() for device in devices})
+        if not serials:
+            raise MccError("No USB-234 with a readable serial number is connected.")
+        if selected is None and len(serials) > 1:
+            selected, chosen = QtWidgets.QInputDialog.getItem(
+                parent, TITLE, "USB-234 serial number", serials, editable=False,
             )
             if not chosen:
                 return
-        selected_serial = (serial.strip() if serial is not None else devices[0].unique_id).upper()
-        matches = [device for device in devices if device.unique_id.upper() == selected_serial]
-        if len(matches) != 1:
-            raise MccError(f"Expected one USB-234 with serial {selected_serial}. Found {len(matches)}.")
+        selected = selected or serials[0]
+    if selected and (not selected.isascii() or not selected.isalnum()):
+        raise MccError("Enter a valid USB-234 board serial.")
 
-        with _bench_dialog_lock(selected_serial):
-            with _registered_device(ul, matches[0], ErrorCode.BOARDNUMINUSE) as daq:
-                Usb234OutputTestDialog(selected_serial, daq, parent).exec()
-    except ul.ULError as exc:
-        raise MccError(str(exc)) from exc
+    @contextmanager
+    def open_board(original):
+        with (nullcontext() if original == selected else _bench_dialog_lock(original)):
+            ul, board_in_use, devices = _mcc_devices()
+            matches = [device for device in devices if device.unique_id.upper() == original]
+            if len(matches) != 1:
+                raise MccError(f"Reconnect the original USB-234 board, serial {original}.")
+            with _registered_device(ul, matches[0], board_in_use) as daq:
+                yield daq
+
+    with (_bench_dialog_lock(selected) if selected else nullcontext()):
+        Usb234OutputTestDialog(selected, None, parent, store=store, open_board=open_board).exec()
 
 
 class Usb234OutputTestDialog(QtWidgets.QDialog):
-    def __init__(self, serial: str, daq: MccDaq, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(self, serial: str | None, daq: MccDaq | None,
+                 parent: QtWidgets.QWidget | None = None, *, store=None, open_board=None) -> None:
         super().__init__(parent)
+        serial = serial.strip().upper() if serial else None
         self.setWindowTitle(TITLE)
         icon = load_app_icon(ICON_NAME, ASSETS)
         self.setWindowIcon(icon)
         self.setObjectName("glassDialog")
         self.setMinimumWidth(575)
         self.setStyleSheet(BENCH_STYLE)
-        self._daq = daq
         self._planner = DacCommandPlanner([
             DacChannelConfig(channel, f"AOUT{channel}", AOUT_MIN_V, AOUT_MAX_V)
             for channel, _, _ in ANALOG_OUTPUTS
         ])
-        self._active: tuple[str, int] | None = None
-        self._bench_confirmed = False
-        self._reset_required = False
+        store = store if store is not None else HardwareSafetyStore(default_safety_path())
+        if open_board is None:
+            @contextmanager
+            def open_board(original):
+                if original != serial or daq is None:
+                    raise MccError(f"Reconnect the original USB-234 board, serial {original}.")
+                yield daq
+        channel_map = {
+            "analog": [[channel, pin] for channel, pin, _ in ANALOG_OUTPUTS],
+            "digital": [[channel, pin] for channel, pin, _ in DIGITAL_OUTPUTS],
+        }
+        self._session = OutputSession(store, serial, channel_map, open_board, self._drive_off)
+        self._lifecycle = SafetyLifecycle(
+            APP_ID, store=store, recover_own=self._session.recover,
+            release_held=self._session.release, is_holding=self._session.is_holding,
+            stop_workers=lambda: not self._work_active,
+        )
+        self._work_active = False
+        self._startup_scheduled = False
+        self._startup_done = False
+        self._closing_requested = False
+        self._result_code = QtWidgets.QDialog.DialogCode.Rejected
+        self._output_ready = False
+        self._operation = ""
+        self._runner = LifecycleRunner(self)
+        self._runner.finished.connect(self._work_finished)
         self._command_buttons: dict[tuple[str, int], tuple[QtWidgets.QPushButton, ...]] = {}
         self._off_buttons: dict[tuple[str, int], QtWidgets.QPushButton] = {}
         self._channel_labels: dict[tuple[str, int], QtWidgets.QLabel] = {}
@@ -208,7 +256,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         mark.setPixmap(icon.pixmap(42, 42))
         title = QtWidgets.QLabel("USB-234 Output Test")
         title.setObjectName("benchTitle")
-        identity = QtWidgets.QLabel(f"Connected · Serial {serial}")
+        identity = QtWidgets.QLabel(f"Board serial {serial}" if serial else "No board selected")
         identity.setObjectName("benchBoard")
         header_text = QtWidgets.QVBoxLayout()
         header_text.setSpacing(0)
@@ -217,6 +265,10 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         header.addWidget(mark)
         header.addLayout(header_text, 1)
         layout.addLayout(header)
+        self._banner = SafetyBanner(self)
+        self._banner.label.setWordWrap(True)
+        self._banner.recover_requested.connect(self._recover)
+        layout.addWidget(self._banner)
 
         interlock = QtWidgets.QFrame()
         interlock.setObjectName("benchInterlock")
@@ -283,7 +335,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         layout.addWidget(self._status)
 
         buttons = QtWidgets.QHBoxLayout()
-        self._reset_button = self._button("Reset All", lambda: self._reset_all("All outputs are off."), "benchReset")
+        self._reset_button = self._button("Reset All", self._reset_all, "benchReset")
         guide_button = self._button("Test Guide", self._show_guide, "benchFooter")
         close_button = self._button("Close", self.reject, "benchFooter")
         buttons.addWidget(self._reset_button)
@@ -291,6 +343,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         for button in (guide_button, close_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
+        self._closeout = _BenchCloseoutGuard(self, self._lifecycle, banner=self._banner)
         self._update_controls()
         self._armed.setFocus()
 
@@ -382,8 +435,9 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             "AOUT1 offers 0.50 V and 1.00 V. Compare each meter reading with the requested value. "
             "Off sets an analog channel to 0 V.<br><br>"
             "Put the probes in place before driving an output. One output stays active until you "
-            "switch it off, use Reset All, or close the test. At initialization and normal close, "
-            "both analog channels are set to 0 V and all digital lines return to input mode.<br><br>"
+            "switch it off, choose another output, use Reset All, or close the test. "
+            "An off check sets both analog channels to 0 V and releases every digital line. "
+            "Use the meter to check the physical output.<br><br>"
             "<b>Legacy MCC output assignments</b><br>"
             "The USB-234 uses the same digital bit and analog channel numbers as the old PCI board.<br><br>"
             "<table cellspacing='4' cellpadding='2'>"
@@ -405,108 +459,172 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         layout.addWidget(buttons)
         guide.exec()
 
-    def _set_armed(self, checked: bool) -> None:
-        if checked:
-            self._bench_confirmed = True
-            self._reset_all("All outputs are off. Choose an output to test.")
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        if not self._startup_scheduled:
+            self._startup_scheduled = True
+            self._update_controls()
+            QtCore.QTimer.singleShot(0, self._startup)
+
+    def _startup(self) -> None:
+        self._start_work("startup", self._lifecycle.startup)
+
+    def _start_work(self, operation, method) -> None:
+        if self._closing_requested or self._work_active:
             return
-        self._set_status("Output controls disabled.")
+        if operation != "startup" and self._startup_scheduled and not self._startup_done:
+            return
+        self._operation = operation
+        self._work_active = self._runner.start(method)
         self._update_controls()
+
+    def _work_finished(self, result) -> None:
+        self._work_active = False
+        if self._operation == "startup":
+            self._startup_done = True
+        if isinstance(result, Exception):
+            pending = describe_pending(APP_ID, self._session.store)
+            self._banner.show_status(pending)
+            self._output_ready = self._output_ready and pending.kind == "none"
+            self._set_status(str(result), "error")
+        elif isinstance(result, str):
+            if self._session.active:
+                self._banner.hide()
+            else:
+                self._banner.show_status(describe_pending(APP_ID, self._session.store))
+            self._set_status(result, "active" if self._session.active else "ready")
+            self._output_ready = True
+        else:
+            self._banner.show_status(result)
+            message = OFF_CONFIRMED if result.ok and result.message == "Outputs verified off." else result.message
+            if self._operation == "startup" and result.ok:
+                message += " Confirm the harness is disconnected before testing."
+            self._set_status(message, "ready" if result.ok else "error")
+        self._update_controls()
+
+    def _set_armed(self, checked: bool) -> None:
+        self._output_ready = False
+        if checked:
+            self._reset_all()
+        else:
+            self._set_status("Output controls disabled.")
+            self._update_controls()
 
     def _set_status(self, text: str, level: str = "neutral") -> None:
         set_semantic_status(self._status, text, level, accessible_name="Output status", show_prefix=False)
 
     def _update_controls(self) -> None:
-        idle = self._active is None
-        ready = self._armed.isChecked() and not self._reset_required
-        self._armed.setEnabled(idle and not self._reset_required)
-        self._aout0_voltage.setEnabled(not self._reset_required and (idle or self._active == ("analog", 0)))
+        idle = (not self._work_active and not self._closing_requested
+                and (not self._startup_scheduled or self._startup_done))
+        active_output = self._session.active if idle else None
+        ready = idle and self._armed.isChecked() and self._output_ready
+        self._armed.setEnabled(idle and self._session.serial is not None and active_output is None)
+        self._banner.recover_button.setEnabled(idle)
+        self._aout0_voltage.setEnabled(ready)
         for output, buttons in self._command_buttons.items():
-            enabled = ready and (idle or self._active == output)
             for button in buttons:
                 valid_value = button is not self._aout0_apply or self._aout0_voltage.hasAcceptableInput()
-                button.setEnabled(enabled and valid_value)
-            self._off_buttons[output].setEnabled(ready and self._active == output)
+                button.setEnabled(ready and valid_value)
+            active = active_output == output
+            self._off_buttons[output].setEnabled(ready and active)
             label = self._channel_labels[output]
-            active = ready and self._active == output
             if label.property("active") != active:
                 label.setProperty("active", active)
                 label.style().unpolish(label)
                 label.style().polish(label)
-        self._reset_button.setEnabled(self._armed.isChecked())
-
-    def write_voltage(self, channel: int, voltage: float) -> int:
-        return self._daq.analog_output(channel, voltage, BIP10VOLTS)
+        self._reset_button.setEnabled(idle and self._armed.isChecked())
 
     def _apply_aout0(self) -> None:
         if self._aout0_voltage.hasAcceptableInput():
             self._apply("analog", 0, float(self._aout0_voltage.text()))
 
     def _apply(self, kind: str, channel: int, value: float | bool) -> None:
-        output = kind, channel
-        if not self._armed.isChecked() or self._reset_required or self._active not in (None, output):
+        if not self._armed.isChecked() or not self._output_ready:
             return
         command = self._planner.plan_write(channel, float(value)) if kind == "analog" else None
         if command is not None and not command.allowed:
             self._set_status(command.reason, "error")
             return
-        self._active = output
-        self._update_controls()
-        try:
-            if command is not None:
-                raw = execute_dac_command(self, command)
-                level = f"{float(value):.3f} V (DAC code {raw})"
-            else:
-                self._daq.digital_output(AUXPORT, channel, bool(value))
-                level = "High (1)" if value else "Low (0)"
-        except (RuntimeError, OSError, ValueError) as exc:
-            self._switch_off(kind, channel, f"Write failed. {exc}")
-            return
-        self._set_status(f"Active output {self._output_name(kind, channel)} · {level}. Use Off to end the test.", "active")
 
-    def _drive_off(self, kind: str, channel: int) -> None:
+        def apply():
+            result = self._lifecycle.prepare_output()
+            if not result.ok:
+                return result
+
+            def write(daq):
+                if command is not None:
+                    raw = daq.analog_output(command.channel_number, command.voltage_v, BIP10VOLTS)
+                    return f"{float(value):.3f} V (DAC code {raw})"
+                daq.digital_output(AUXPORT, channel, bool(value))
+                return "High (1)" if value else "Low (0)"
+
+            level = self._session.hold((kind, channel), write)
+            return f"Active output {self._output_name(kind, channel)} · {level}. Use Off to end the test."
+
+        self._start_work("apply", apply)
+
+    @staticmethod
+    def _drive_off(daq, kind: str, channel: int) -> None:
         if kind == "analog":
-            execute_dac_command(self, self._planner.plan_zero(channel))
+            outcome = daq.analog_output(channel, 0.0, BIP10VOLTS)
         else:
-            self._daq.release_digital_output(AUXPORT, channel)
+            outcome = daq.release_digital_output(AUXPORT, channel)
+        if outcome is False:
+            raise MccError("The board rejected the off command.")
 
-    def _switch_off(self, kind: str, channel: int, preceding_error: str = "") -> None:
-        if self._active != (kind, channel):
-            return
-        name = self._output_name(kind, channel)
-        try:
-            self._drive_off(kind, channel)
-        except (RuntimeError, OSError, ValueError) as exc:
-            self._reset_required = True
-            message = f"{name} reset failed. {exc} Keep the harness disconnected and use Reset All."
-        else:
-            self._active = None
-            state = "0 V" if kind == "analog" else "input mode"
-            message = f"{name} off. Output returned to {state}."
-        self._update_controls()
-        self._set_status(f"{preceding_error} {message}".strip(),
-                         "error" if preceding_error or self._reset_required else "ready")
+    def _switch_off(self, kind: str, channel: int) -> None:
+        if self._session.active == (kind, channel):
+            self._recover()
 
-    def _reset_all(self, success_message: str) -> bool:
-        errors = []
-        for kind, channels in (("analog", ANALOG_OUTPUTS), ("digital", DIGITAL_OUTPUTS)):
-            for channel, _, _ in channels:
-                try:
-                    self._drive_off(kind, channel)
-                except (RuntimeError, OSError, ValueError) as exc:
-                    errors.append(f"{self._output_name(kind, channel)}: {exc}")
-        self._reset_required = bool(errors)
-        if errors:
-            self._set_status(f"Reset failed. {'. '.join(errors)}. Keep the harness disconnected.", "error")
-        else:
-            self._active = None
-            self._set_status(success_message, "ready")
-        self._update_controls()
-        return not errors
+    def _recover(self) -> None:
+        def recover():
+            before = describe_pending(APP_ID, self._session.store)
+            result = self._lifecycle.recover_now()
+            if (result.ok and before.kind == "own"
+                    and before.state["plan"].get("board_serial") == self._session.serial):
+                return OFF_CONFIRMED
+            return result
+
+        self._start_work("recover", recover)
+
+    def _reset_all(self) -> None:
+        def reset():
+            own_selected = describe_pending(APP_ID, self._session.store)
+            result = self._lifecycle.prepare_output()
+            if not result.ok:
+                return result
+            if (own_selected.kind != "own"
+                    or own_selected.state["plan"].get("board_serial") != self._session.serial):
+                self._session.reset_selected()
+            return OFF_CONFIRMED
+
+        self._start_work("reset", reset)
 
     def done(self, result: int) -> None:
-        if not self._bench_confirmed or self._reset_all("All outputs are off."):
-            super().done(result)
+        self._result_code = result
+        self.close()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._closing_requested = True
+        self._update_controls()
+        self._closeout.handle_close(event)
+        if event.isAccepted():
+            super().done(self._result_code)
+
+
+class _BenchCloseoutGuard(CloseoutGuard):
+    def _closeout_finished(self, result):
+        window = self._window
+        message = getattr(result, "message", str(result))
+        if message == "Outputs verified off.":
+            message = OFF_CONFIRMED
+        window._set_status(message, "ready" if getattr(result, "can_close", False) else "error")
+        super()._closeout_finished(result)
+        if not self._closing:  # the operator canceled
+            window._closing_requested = False
+            window._update_controls()
+            if window._startup_scheduled and not window._startup_done:
+                window._startup()
 
 
 def run_usb234_output_test(serial: str | None = None) -> int:
