@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from rapid_main.dac import DacChannelConfig, DacCommandPlanner, execute_dac_command
-from rapid_main.glass_theme import apply_main_glass_theme
+from rapid_main.glass_theme import TOKENS, apply_main_glass_theme, set_semantic_status
 from rapidpy_common.mcc_daq import MccDaq, MccError
 from rapidpy_common.ui import apply_liquid_glass_theme, load_app_icon, set_app_icon
 
@@ -36,6 +36,71 @@ ANALOG_OUTPUTS = (
     (0, 14, "ARM DC bias setpoint (ARMVoltageOut)"),
     (1, 15, "IRM charge setpoint (IRMVoltageOut)"),
 )
+
+BENCH_STYLE = f"""
+QDialog#glassDialog, QDialog#usb234Guide {{
+    background: #f6efed;
+}}
+QLabel {{ background: transparent; color: {TOKENS.ink}; }}
+QLabel#benchTitle {{ color: {TOKENS.maroon_dark}; font-size: 22px; font-weight: 700; }}
+QLabel#benchBoard, QLabel#benchPin, QLabel#benchRange {{ color: {TOKENS.muted}; }}
+QLabel#benchSection {{ color: {TOKENS.maroon_dark}; font-size: 14px; font-weight: 700; }}
+QLabel#benchChannel {{
+    font-weight: 700; padding: 2px 4px; border-radius: 4px; border-left: 3px solid transparent;
+}}
+QLabel#benchChannel[active="true"] {{
+    color: {TOKENS.maroon_dark}; background: #f4e0e5; border-left-color: {TOKENS.maroon};
+}}
+QFrame#benchInterlock {{
+    background: #fff3d4; border: 1px solid #e5c979; border-left: 3px solid #b87b12;
+    border-radius: 7px;
+}}
+QFrame#benchInterlock QCheckBox {{ background: transparent; color: #51360d; }}
+QFrame#benchInterlock QCheckBox::indicator {{
+    width: 14px; height: 14px; background: #fffdf8; border: 1px solid #aa8849;
+    border-radius: 3px;
+}}
+QFrame#benchInterlock QCheckBox::indicator:checked {{
+    background: {TOKENS.maroon}; border-color: {TOKENS.maroon};
+}}
+QFrame#benchOutputs, QTextBrowser#benchGuideText {{
+    background: #fffbfa; border: 1px solid #e5d8d9; border-radius: 10px;
+}}
+QPushButton#benchCommand, QPushButton#benchOff, QPushButton#benchReset,
+QPushButton#benchFooter {{
+    min-height: 20px; padding: 3px 9px; border-radius: 6px;
+    color: {TOKENS.ink}; background: #ffffff; border: 1px solid #d6c5c9;
+}}
+QPushButton#benchCommand:hover, QPushButton#benchFooter:hover {{ background: #f8eaed; }}
+QPushButton#benchCommand:pressed, QPushButton#benchFooter:pressed {{ background: #eedadd; }}
+QPushButton#benchOff:enabled, QPushButton#benchReset:enabled {{
+    color: white; background: {TOKENS.maroon}; border-color: {TOKENS.maroon};
+    font-weight: 650;
+}}
+QPushButton#benchOff:hover:enabled, QPushButton#benchReset:hover:enabled {{
+    background: {TOKENS.maroon_dark};
+}}
+QPushButton#benchOff:focus:enabled, QPushButton#benchReset:focus:enabled {{
+    border: 1px solid {TOKENS.gold};
+}}
+QLineEdit#benchVoltage {{
+    min-height: 20px; padding: 3px 7px; border-radius: 6px;
+    background: white; border: 1px solid #bdabb0;
+}}
+QPushButton#benchCommand:disabled, QPushButton#benchOff:disabled, QPushButton#benchReset:disabled,
+QLineEdit#benchVoltage:disabled {{
+    color: #786b6f; background: #f3eeee; border: 1px dashed #c8b6b2; font-weight: 400;
+}}
+QPushButton:focus, QLineEdit#benchVoltage:focus, QCheckBox:focus {{
+    border: 1px solid {TOKENS.maroon};
+}}
+QLabel#benchStatus {{
+    padding: 7px 10px; border-radius: 7px; background: #efe5e6; color: #513a40;
+}}
+QLabel#benchStatus[status="ready"] {{ background: #e9f1e9; color: #24502e; }}
+QLabel#benchStatus[status="active"] {{ background: #f4e0e5; color: {TOKENS.maroon_dark}; }}
+QLabel#benchStatus[status="error"] {{ background: #fce6e4; color: #891d21; }}
+"""
 
 
 @contextmanager
@@ -117,9 +182,11 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
     def __init__(self, serial: str, daq: MccDaq, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(TITLE)
-        self.setWindowIcon(load_app_icon(ICON_NAME, ASSETS))
+        icon = load_app_icon(ICON_NAME, ASSETS)
+        self.setWindowIcon(icon)
         self.setObjectName("glassDialog")
         self.setMinimumWidth(575)
+        self.setStyleSheet(BENCH_STYLE)
         self._daq = daq
         self._planner = DacCommandPlanner([
             DacChannelConfig(channel, f"AOUT{channel}", AOUT_MIN_V, AOUT_MAX_V)
@@ -130,26 +197,55 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         self._reset_required = False
         self._command_buttons: dict[tuple[str, int], tuple[QtWidgets.QPushButton, ...]] = {}
         self._off_buttons: dict[tuple[str, int], QtWidgets.QPushButton] = {}
+        self._channel_labels: dict[tuple[str, int], QtWidgets.QLabel] = {}
 
         layout = QtWidgets.QVBoxLayout(self)
-        identity = QtWidgets.QLabel(f"USB-234 connected · Serial {serial}")
-        identity.setObjectName("dialogTitle")
-        layout.addWidget(identity)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
+        header = QtWidgets.QHBoxLayout()
+        header.setSpacing(10)
+        mark = QtWidgets.QLabel()
+        mark.setPixmap(icon.pixmap(42, 42))
+        title = QtWidgets.QLabel("USB-234 Output Test")
+        title.setObjectName("benchTitle")
+        identity = QtWidgets.QLabel(f"Connected · Serial {serial}")
+        identity.setObjectName("benchBoard")
+        header_text = QtWidgets.QVBoxLayout()
+        header_text.setSpacing(0)
+        header_text.addWidget(title)
+        header_text.addWidget(identity)
+        header.addWidget(mark)
+        header.addLayout(header_text, 1)
+        layout.addLayout(header)
 
+        interlock = QtWidgets.QFrame()
+        interlock.setObjectName("benchInterlock")
+        interlock_layout = QtWidgets.QHBoxLayout(interlock)
+        interlock_layout.setContentsMargins(10, 5, 10, 5)
         self._armed = QtWidgets.QCheckBox("Lab harness disconnected. Only the meter is connected.")
         self._armed.toggled.connect(self._set_armed)
-        layout.addWidget(self._armed)
+        interlock_layout.addWidget(self._armed)
+        layout.addWidget(interlock)
 
-        outputs = QtWidgets.QGridLayout()
+        panel = QtWidgets.QFrame()
+        panel.setObjectName("benchOutputs")
+        outputs = QtWidgets.QGridLayout(panel)
+        outputs.setContentsMargins(10, 7, 10, 8)
+        outputs.setHorizontalSpacing(8)
+        outputs.setVerticalSpacing(3)
         outputs.setColumnStretch(0, 1)
-        for row, (bit, pin, role) in enumerate(DIGITAL_OUTPUTS):
+        self._add_output_heading(outputs, 0, "Digital outputs")
+        for row, (bit, pin, role) in enumerate(DIGITAL_OUTPUTS, start=1):
             output = ("digital", bit)
             low = self._button("Low (0)", lambda _, bit=bit: self._apply("digital", bit, False))
             high = self._button("High (1)", lambda _, bit=bit: self._apply("digital", bit, True))
-            self._add_output_row(outputs, row, output, f"DIO{bit} · Pin {pin} · {role}", (low, high))
+            self._add_output_row(outputs, row, output, pin, role, (low, high))
 
+        analog_heading = len(DIGITAL_OUTPUTS) + 1
+        self._add_output_heading(outputs, analog_heading, "Analog outputs")
         min_v, max_v = AOUT_MIN_V, AOUT_MAX_V
         self._aout0_voltage = QtWidgets.QLineEdit("0.500")
+        self._aout0_voltage.setObjectName("benchVoltage")
         self._aout0_voltage.setAccessibleName(f"AOUT0 voltage, {min_v:.3f} to {max_v:.3f} volts")
         validator = QtGui.QDoubleValidator(min_v, max_v, 3, self._aout0_voltage)
         validator.setNotation(QtGui.QDoubleValidator.Notation.StandardNotation)
@@ -157,60 +253,90 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         locale.setNumberOptions(QtCore.QLocale.NumberOption.RejectGroupSeparator)
         validator.setLocale(locale)
         self._aout0_voltage.setValidator(validator)
+        self._aout0_voltage.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        self._aout0_voltage.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
         self._aout0_voltage.setFixedWidth(78)
         self._aout0_apply = self._button("Apply V", self._apply_aout0)
         self._aout0_voltage.textChanged.connect(self._update_controls)
-        aout0_value = QtWidgets.QHBoxLayout()
-        aout0_value.addWidget(self._aout0_voltage)
-        aout0_value.addWidget(QtWidgets.QLabel(f"{min_v:.3f}–{max_v:.3f} V"))
+        range_label = QtWidgets.QLabel(f"{min_v:.3f}–{max_v:.3f} V")
+        range_label.setObjectName("benchRange")
         channel, pin, role = ANALOG_OUTPUTS[0]
-        self._add_output_row(outputs, len(DIGITAL_OUTPUTS), ("analog", channel),
-                             f"AOUT{channel} · Pin {pin} · {role}", (self._aout0_apply,))
-        outputs.addLayout(aout0_value, len(DIGITAL_OUTPUTS), 1)
+        aout0_controls = self._add_output_row(
+            outputs, analog_heading + 1, ("analog", channel), pin, role, (self._aout0_apply,),
+        )
+        aout0_controls.insertWidget(0, self._aout0_voltage)
+        aout0_controls.insertWidget(1, range_label)
 
         channel, pin, role = ANALOG_OUTPUTS[1]
         presets = tuple(
             self._button(f"{voltage:.2f} V", lambda _, voltage=voltage: self._apply("analog", 1, voltage))
             for voltage in (0.50, 1.00)
         )
-        self._add_output_row(outputs, len(DIGITAL_OUTPUTS) + 1, ("analog", channel),
-                             f"AOUT{channel} · Pin {pin} · {role}", presets)
-        layout.addLayout(outputs)
+        self._add_output_row(outputs, analog_heading + 2, ("analog", channel), pin, role, presets)
+        layout.addWidget(panel)
 
-        self._status = QtWidgets.QLabel("Confirm the harness is disconnected to initialize all outputs.")
+        self._status = QtWidgets.QLabel()
+        self._status.setObjectName("benchStatus")
         self._status.setWordWrap(True)
         self._status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self._set_status("Confirm the harness is disconnected to initialize all outputs.")
         layout.addWidget(self._status)
 
         buttons = QtWidgets.QHBoxLayout()
-        self._reset_button = self._button("Reset All", lambda: self._reset_all("All outputs are off."))
-        guide_button = self._button("Test Guide", self._show_guide)
-        close_button = self._button("Close", self.reject)
+        self._reset_button = self._button("Reset All", lambda: self._reset_all("All outputs are off."), "benchReset")
+        guide_button = self._button("Test Guide", self._show_guide, "benchFooter")
+        close_button = self._button("Close", self.reject, "benchFooter")
+        buttons.addWidget(self._reset_button)
         buttons.addStretch()
-        for button in (self._reset_button, guide_button, close_button):
+        for button in (guide_button, close_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
         self._update_controls()
         self._armed.setFocus()
 
     @staticmethod
-    def _button(text, action) -> QtWidgets.QPushButton:
+    def _button(text, action, style="benchCommand") -> QtWidgets.QPushButton:
         button = QtWidgets.QPushButton(text)
+        button.setObjectName(style)
         button.setAutoDefault(False)
         button.clicked.connect(action)
         return button
 
-    def _add_output_row(self, grid, row: int, output: tuple[str, int], label: str, commands) -> None:
-        grid.addWidget(QtWidgets.QLabel(label), row, 0)
+    @staticmethod
+    def _add_output_heading(grid: QtWidgets.QGridLayout, row: int, title: str) -> None:
+        heading = QtWidgets.QLabel(title)
+        heading.setObjectName("benchSection")
+        grid.addWidget(heading, row, 0, 1, 3)
+
+    def _add_output_row(self, grid, row: int, output: tuple[str, int], pin: int, role: str, commands) -> QtWidgets.QHBoxLayout:
         name = self._output_name(*output)
-        for column, button in enumerate(commands, start=3 - len(commands)):
+        labels = QtWidgets.QHBoxLayout()
+        labels.setSpacing(6)
+        channel = QtWidgets.QLabel(name)
+        channel.setObjectName("benchChannel")
+        channel.setFixedWidth(56)
+        pin_label = QtWidgets.QLabel(f"Pin {pin}")
+        pin_label.setObjectName("benchPin")
+        pin_label.setFixedWidth(38)
+        labels.addWidget(channel)
+        labels.addWidget(pin_label)
+        labels.addWidget(QtWidgets.QLabel(role), 1)
+        grid.addLayout(labels, row, 0)
+        self._channel_labels[output] = channel
+        controls = QtWidgets.QHBoxLayout()
+        controls.setSpacing(6)
+        for button in commands:
             button.setAccessibleName(f"{name} {button.text()}")
-            grid.addWidget(button, row, column)
-        off = self._button("Off", lambda: self._switch_off(*output))
+            button.setMinimumWidth(64)
+            controls.addWidget(button, 1)
+        grid.addLayout(controls, row, 1)
+        off = self._button("Off", lambda: self._switch_off(*output), "benchOff")
+        off.setMinimumWidth(46)
         off.setAccessibleName(f"{name} Off")
-        grid.addWidget(off, row, 3)
+        grid.addWidget(off, row, 2)
         self._command_buttons[output] = commands
         self._off_buttons[output] = off
+        return controls
 
     @staticmethod
     def _output_name(kind: str, channel: int) -> str:
@@ -218,12 +344,18 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
 
     def _show_guide(self) -> None:
         guide = QtWidgets.QDialog(self)
+        guide.setObjectName("usb234Guide")
         guide.setWindowTitle("USB-234 Test Guide")
         guide.setWindowIcon(self.windowIcon())
         guide.resize(550, 520)
         instructions = QtWidgets.QTextBrowser(guide)
+        instructions.setObjectName("benchGuideText")
         instructions.setAccessibleName("USB-234 test instructions and legacy assignments")
         instructions.setOpenExternalLinks(True)
+        instructions.document().setDefaultStyleSheet(
+            f"body {{ color: {TOKENS.ink}; }} b, a {{ color: {TOKENS.maroon_dark}; }} "
+            "th { background: #f2e4e6; }"
+        )
         digital_rows = "".join(
             f"<tr><td>DIO{bit}</td><td>{pin}</td><td>{role}</td></tr>"
             for bit, pin, role in DIGITAL_OUTPUTS
@@ -278,8 +410,11 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             self._bench_confirmed = True
             self._reset_all("All outputs are off. Choose an output to test.")
             return
-        self._status.setText("Output controls disabled.")
+        self._set_status("Output controls disabled.")
         self._update_controls()
+
+    def _set_status(self, text: str, level: str = "neutral") -> None:
+        set_semantic_status(self._status, text, level, accessible_name="Output status", show_prefix=False)
 
     def _update_controls(self) -> None:
         idle = self._active is None
@@ -292,6 +427,12 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
                 valid_value = button is not self._aout0_apply or self._aout0_voltage.hasAcceptableInput()
                 button.setEnabled(enabled and valid_value)
             self._off_buttons[output].setEnabled(ready and self._active == output)
+            label = self._channel_labels[output]
+            active = ready and self._active == output
+            if label.property("active") != active:
+                label.setProperty("active", active)
+                label.style().unpolish(label)
+                label.style().polish(label)
         self._reset_button.setEnabled(self._armed.isChecked())
 
     def write_voltage(self, channel: int, voltage: float) -> int:
@@ -307,7 +448,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             return
         command = self._planner.plan_write(channel, float(value)) if kind == "analog" else None
         if command is not None and not command.allowed:
-            self._status.setText(command.reason)
+            self._set_status(command.reason, "error")
             return
         self._active = output
         self._update_controls()
@@ -321,7 +462,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         except (RuntimeError, OSError, ValueError) as exc:
             self._switch_off(kind, channel, f"Write failed. {exc}")
             return
-        self._status.setText(f"{self._output_name(kind, channel)} set to {level}. Use Off to end the test.")
+        self._set_status(f"Active output {self._output_name(kind, channel)} · {level}. Use Off to end the test.", "active")
 
     def _drive_off(self, kind: str, channel: int) -> None:
         if kind == "analog":
@@ -343,7 +484,8 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             state = "0 V" if kind == "analog" else "input mode"
             message = f"{name} off. Output returned to {state}."
         self._update_controls()
-        self._status.setText(f"{preceding_error} {message}".strip())
+        self._set_status(f"{preceding_error} {message}".strip(),
+                         "error" if preceding_error or self._reset_required else "ready")
 
     def _reset_all(self, success_message: str) -> bool:
         errors = []
@@ -355,10 +497,10 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
                     errors.append(f"{self._output_name(kind, channel)}: {exc}")
         self._reset_required = bool(errors)
         if errors:
-            self._status.setText(f"Reset failed. {'. '.join(errors)}. Keep the harness disconnected.")
+            self._set_status(f"Reset failed. {'. '.join(errors)}. Keep the harness disconnected.", "error")
         else:
             self._active = None
-            self._status.setText(success_message)
+            self._set_status(success_message, "ready")
         self._update_controls()
         return not errors
 
