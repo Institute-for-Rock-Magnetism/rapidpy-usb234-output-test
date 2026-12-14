@@ -243,6 +243,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         self._work_active = False
         self._startup_scheduled = False
         self._startup_done = False
+        self._live_owner = False
         self._closing_requested = False
         self._result_code = QtWidgets.QDialog.DialogCode.Rejected
         self._output_ready = False
@@ -490,6 +491,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             self._startup_done = True
         if isinstance(result, Exception):
             pending = describe_pending(APP_ID, self._session.store)
+            self._live_owner = pending.kind == "live"
             self._banner.show_status(pending)
             self._output_ready = self._output_ready and pending.kind == "none"
             self._set_status(str(result), "error")
@@ -501,6 +503,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             self._set_status(result, "active" if self._session.active else "ready")
             self._output_ready = True
         else:
+            self._live_owner = result.kind == "live"
             self._banner.show_status(result)
             message = OFF_CONFIRMED if result.ok and result.message == "Outputs verified off." else result.message
             if self._operation == "startup" and result.ok:
@@ -520,7 +523,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         set_semantic_status(self._status, text, level, accessible_name="Output status", show_prefix=False)
 
     def _update_controls(self) -> None:
-        idle = (not self._work_active and not self._closing_requested
+        idle = (not self._live_owner and not self._work_active and not self._closing_requested
                 and (not self._startup_scheduled or self._startup_done))
         active_output = self._session.active if idle else None
         ready = idle and self._armed.isChecked() and self._output_ready
