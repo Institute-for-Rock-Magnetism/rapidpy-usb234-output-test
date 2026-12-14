@@ -34,6 +34,7 @@ class OutputSession:
         self.write_off = write_off
         self.active = None
         self._hold = None
+        self.opened_serials = set()
 
     def _profile(self, serial):
         return {"board_serial": serial, "channel_map": self.channel_map}
@@ -79,6 +80,7 @@ class OutputSession:
         with self.store.operation_lease():
             self._check_admission()
             with self.open_board(self.serial) as daq:
+                self.opened_serials.add(self.serial)
                 record = self._begin("reset_outputs", None)
                 acknowledged = self._reset(daq)
             self._finish(*record, acknowledged)
@@ -88,6 +90,7 @@ class OutputSession:
             lease.enter_context(self.store.operation_lease())
             self._check_admission()
             daq = board.enter_context(self.open_board(self.serial))
+            self.opened_serials.add(self.serial)
             record = self._begin("hold_output", output)
             self._hold = (lease.pop_all(), board.pop_all(), record, daq)
         self.active = output
@@ -114,7 +117,7 @@ class OutputSession:
                 acknowledged = self._reset(daq)
             self._finish(*record, acknowledged)
 
-    def recover(self, state):
+    def recover(self, state, *, closing=False):
         with self.store.operation_lease():
             pending = describe_pending(APP_ID, self.store)
             current = pending.state
@@ -126,6 +129,9 @@ class OutputSession:
                     or not isinstance(serial, str) or not serial.isascii() or not serial.isalnum()
                     or current["profile"] != self._profile(serial)):
                 raise HardwareSafetyError("The saved USB-234 board or channel map does not match this test.")
+            if closing and serial not in self.opened_serials:
+                raise HardwareSafetyError("No session connection to this USB-234. Use Recover now.")
             with self.open_board(serial) as daq:
+                self.opened_serials.add(serial)
                 acknowledged = self._reset(daq)
             self._finish(current["token"], current["profile"], plan, acknowledged)

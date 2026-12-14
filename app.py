@@ -199,7 +199,12 @@ def show_output_test(parent: QtWidgets.QWidget | None = None, *, serial: str | N
                 yield daq
 
     with (_bench_dialog_lock(selected) if selected else nullcontext()):
-        Usb234OutputTestDialog(selected, None, parent, store=store, open_board=open_board).exec()
+        from rapidpy_common.safety_ui import exec_with_closeout
+        dialog = Usb234OutputTestDialog(selected, None, parent, store=store, open_board=open_board)
+        # The standalone tester needs a top-level event loop for aboutToQuit.
+        if parent is None:
+            dialog.show()
+        exec_with_closeout(dialog, modal=parent is not None)
 
 
 class Usb234OutputTestDialog(QtWidgets.QDialog):
@@ -230,7 +235,8 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         }
         self._session = OutputSession(store, serial, channel_map, open_board, self._drive_off)
         self._lifecycle = SafetyLifecycle(
-            APP_ID, store=store, recover_own=self._session.recover,
+            APP_ID, store=store,
+            recover_own=lambda state: self._session.recover(state, closing=self._closing_requested),
             release_held=self._session.release, is_holding=self._session.is_holding,
             stop_workers=lambda: not self._work_active,
         )
