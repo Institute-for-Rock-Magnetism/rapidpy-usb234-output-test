@@ -9,12 +9,12 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from rapidpy_common.dac import DacChannelConfig, DacCommandPlanner
 from rapidpy_common.glass_theme import TOKENS, apply_main_glass_theme, set_semantic_status
-from rapidpy_common.hardware_safety import HardwareSafetyStore, default_safety_path
+from rapidpy_common.hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path
 from rapidpy_common.mcc_daq import MccDaq, MccError
 from rapidpy_common.safety_ui import CloseoutGuard, LifecycleRunner, SafetyBanner
 from rapidpy_common.startup_closeout import SafetyLifecycle, describe_pending
 from rapidpy_common.ui import apply_liquid_glass_theme, load_app_icon, set_app_icon
-from .safety import APP_ID, OFF_CONFIRMED, OutputSession
+from .safety import APP_ID, OFF_CONFIRMED, VALVES_OFF, XYZ_MOVING, OutputSession
 
 
 AUXPORT = 1
@@ -290,7 +290,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         }
         self._session = OutputSession(store, serial, channel_map, open_board, self._drive_off)
         self._lifecycle = SafetyLifecycle(
-            APP_ID, store=store,
+            APP_ID, store=self._session.view,
             recover_own=lambda state: self._session.recover(state, closing=self._closing_requested),
             release_held=self._session.release, is_holding=self._session.is_holding,
             stop_workers=lambda: not self._work_active,
@@ -340,7 +340,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         )
         interlock_layout = QtWidgets.QHBoxLayout(interlock)
         interlock_layout.setContentsMargins(10, 5, 10, 5)
-        self._armed = QtWidgets.QCheckBox("Lab harness disconnected. Only the meter is connected.")
+        self._armed = QtWidgets.QCheckBox("IRM and ARM disconnected. Only a meter or the valves under test are connected.")
         self._armed.toggled.connect(self._set_armed)
         interlock_layout.addWidget(self._armed)
         layout.addWidget(interlock)
@@ -405,7 +405,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         )
         self._status.setWordWrap(True)
         self._status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
-        self._set_status("Confirm the harness is disconnected to initialize all outputs.")
+        self._set_status("Confirm the connections to initialize all outputs.")
         layout.addWidget(self._status)
 
         buttons = QtWidgets.QHBoxLayout()
@@ -417,6 +417,17 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         for button in (guide_button, close_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
+        # Last, so that showing it never moves a button under the pointer.
+        self._motion = QtWidgets.QLabel(
+            "XYZ Control is moving. Turning the rod vacuum off can drop a sample.")
+        self._motion.setObjectName("benchStatus")
+        self._motion.setProperty("status", "active")
+        self._motion.setWordWrap(True)
+        self._motion.hide()
+        layout.addWidget(self._motion)
+        self._motion_timer = QtCore.QTimer(self)
+        self._motion_timer.setInterval(500)
+        self._motion_timer.timeout.connect(self._show_motion)
         layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         self._closeout = _BenchCloseoutGuard(self, self._lifecycle, banner=self._banner)
         self._update_controls()
@@ -494,9 +505,9 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         )
         instructions.setHtml(
             "<b>Bench setup</b><br>"
-            "Disconnect the lab harness. Use a meter in DC volts mode with the black lead in COM "
-            "and the red lead in the V jack. Confirm the harness is disconnected to initialize "
-            "all outputs before testing.<br><br>"
+            "Disconnect the IRM and ARM lines. Connect only a meter or the valves under test, and keep "
+            "the sample rod empty. Use the meter in DC volts mode with the black lead in COM and the "
+            "red lead in the V jack. Confirm the connections to initialize all outputs.<br><br>"
             "<b>Meter check</b><br>"
             "Hold the black probe at GND (pin 32) and the red probe at +VO (pin 31). Expect about 5 V.<br><br>"
             "<b>Digital outputs</b><br>"
@@ -508,6 +519,11 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             "<b>IRM and ARM lines</b><br>"
             "Low on DIO1 fires the IRM. Low on DIO0 connects the ARM box to the coil. The USB-234 powers "
             "up with every line weakly pulled low. Keep both lines disconnected from the IRM/ARM box.<br><br>"
+            "<b>With XYZ Control</b><br>"
+            "Cooling air (DIO2) and the rod vacuum valve (DIO6) can stay on and switch while XYZ Control "
+            "connects, homes or moves. Turning the rod vacuum off during a move can drop a sample. The "
+            "other outputs wait until XYZ Control stops. One output is active at a time, so turning the "
+            "cooling air on turns the rod vacuum off.<br><br>"
             "<b>Analog outputs</b><br>"
             "Move the black probe to AGND (pin 16). Measure AOUT0 (pin 14) and AOUT1 (pin 15). "
             f"Set AOUT0 anywhere from {AOUT_MIN_V:.3f} to {AOUT_MAX_V:.3f} V and click Apply V. "
@@ -544,7 +560,15 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         if not self._startup_scheduled:
             self._startup_scheduled = True
             self._update_controls()
+            self._motion_timer.start()
             QtCore.QTimer.singleShot(0, self._startup)
+
+    def _show_motion(self) -> None:
+        try:
+            moving = self._session.xyz_moving()
+        except HardwareSafetyError:
+            return  # Commands report an unreadable safety file.
+        self._motion.setVisible(moving)
 
     def _startup(self) -> None:
         self._start_work("startup", self._lifecycle.startup)
@@ -562,8 +586,11 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         self._work_active = False
         if self._operation == "startup":
             self._startup_done = True
-        if isinstance(result, Exception):
-            pending = describe_pending(APP_ID, self._session.store)
+        if isinstance(result, Exception) and self._session.is_holding():
+            # A refused command left the held output as it was.
+            self._set_status(str(result), "error")
+        elif isinstance(result, Exception):
+            pending = describe_pending(APP_ID, self._session.view)
             self._live_owner = pending.kind == "live"
             self._banner.show_status(pending)
             self._output_ready = self._output_ready and pending.kind == "none"
@@ -572,7 +599,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             if self._session.active:
                 self._banner.hide()
             else:
-                self._banner.show_status(describe_pending(APP_ID, self._session.store))
+                self._banner.show_status(describe_pending(APP_ID, self._session.view))
             self._set_status(result, "active" if self._session.active else "ready")
             self._output_ready = True
         else:
@@ -580,7 +607,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             self._banner.show_status(result)
             message = OFF_CONFIRMED if result.ok and result.message == "Outputs verified off." else result.message
             if self._operation == "startup" and result.ok:
-                message += " Confirm the harness is disconnected before testing."
+                message += " Confirm the connections before testing."
             self._set_status(message, "ready" if result.ok else "error")
         self._update_controls()
 
@@ -629,6 +656,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             return
 
         def apply():
+            self._session.check_xyz((kind, channel))
             if self._session.active != (kind, channel):
                 result = self._lifecycle.prepare_output()
                 if not result.ok:
@@ -663,7 +691,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
 
     def _recover(self) -> None:
         def recover():
-            before = describe_pending(APP_ID, self._session.store)
+            before = describe_pending(APP_ID, self._session.view)
             result = self._lifecycle.recover_now()
             if (result.ok and before.kind == "own"
                     and before.state["plan"].get("board_serial") == self._session.serial):
@@ -673,9 +701,16 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         self._start_work("recover", recover)
 
     def _reset_all(self) -> None:
+        initialized = self._output_ready
+
         def reset():
+            if self._session.xyz_moving():
+                if not initialized:
+                    raise HardwareSafetyError(f"{XYZ_MOVING} Then select Reset All.")
+                self._session.reset_valves()
+                return VALVES_OFF
             holding = self._session.is_holding()
-            own_selected = describe_pending(APP_ID, self._session.store)
+            own_selected = describe_pending(APP_ID, self._session.view)
             result = self._lifecycle.prepare_output()
             if not result.ok:
                 return result

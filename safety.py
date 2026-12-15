@@ -1,14 +1,19 @@
 """Journal USB-234 bench output holds and confirm delivery of off commands."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 
-from rapidpy_common.hardware_safety import HardwareSafetyError
+from rapidpy_common.hardware_safety import HardwareSafetyError, sharing_motion
 from rapidpy_common.startup_closeout import describe_pending
 
 
 APP_ID = "usb234_output_test"
 OFF_CONFIRMED = "Board accepted all off commands. No physical readback."
+# Cooling air and rod vacuum. These two may switch while XYZ Control moves.
+VALVES = (("digital", 2), ("digital", 6))
+XYZ_MOVING = "XYZ Control is moving. Only the rod vacuum and cooling air can switch until it stops."
+VALVES_OFF = ("Rod vacuum and cooling air are off. No physical readback. "
+              "The other outputs were not reset because XYZ Control is moving.")
 
 
 @dataclass(frozen=True)
@@ -25,9 +30,22 @@ class OutputResetRecord:
         return asdict(self)
 
 
+class _BenchView:
+    """Both journals as one, for this app. A move by XYZ Control is not a conflict."""
+
+    def __init__(self, station):
+        self._station = station
+        self.path = station.path
+
+    def pending(self):
+        state = self._station.valves.pending() or self._station.pending()
+        return None if sharing_motion(state) else state
+
+
 class OutputSession:
     def __init__(self, store, serial, channel_map, open_board, write_off):
         self.store = store
+        self.view = _BenchView(store)
         self.serial = serial
         self.channel_map = channel_map
         self.open_board = open_board
@@ -39,22 +57,36 @@ class OutputSession:
     def _profile(self, serial):
         return {"board_serial": serial, "channel_map": self.channel_map}
 
+    def xyz_moving(self):
+        return self.store.lease_held() and sharing_motion(self.store.pending())
+
+    def check_xyz(self, output=None):
+        """Refuse a blocked output before anything else, such as a held valve, is switched."""
+        if output not in VALVES and self.xyz_moving():
+            raise HardwareSafetyError(XYZ_MOVING)
+
+    @contextmanager
+    def _station_lease(self):
+        self.check_xyz()
+        with self.store.operation_lease():
+            yield
+
     def _check_admission(self):
-        pending = describe_pending(APP_ID, self.store)
+        pending = describe_pending(APP_ID, self.view)
         if pending.kind != "none":
             raise HardwareSafetyError(pending.message)
         if not self.serial:
             raise HardwareSafetyError("Reopen USB-234 Output Test and select a board.")
 
-    def _begin(self, action, output):
+    def _begin(self, store, action, output):
         plan = {
             "helper": APP_ID, "owner_app": APP_ID, "action": action,
             "board_serial": self.serial, "channel": list(output) if output else None,
             "recovery_panel": "Recover now", "physical_readback": False,
         }
         profile = self._profile(self.serial)
-        token = self.store.begin("station_diagnostic", plan, profile)
-        return token, profile, plan
+        token = store.begin("station_diagnostic", plan, profile)
+        return store, token, profile, plan
 
     def _reset(self, daq, outputs=None):
         """Send the off command to the given outputs, or to every output."""
@@ -75,26 +107,37 @@ class OutputSession:
             )
         return tuple(acknowledged)
 
-    def _finish(self, token, profile, plan, acknowledged):
-        self.store.finish(token, profile, OutputResetRecord(plan, profile, acknowledged, True))
+    def _finish(self, store, token, profile, plan, acknowledged):
+        store.finish(token, profile, OutputResetRecord(plan, profile, acknowledged, True))
 
     def reset_selected(self):
-        with self.store.operation_lease():
+        self._reset_under(self.store, self._station_lease())
+
+    def reset_valves(self):
+        if self.is_holding():
+            self.release()
+        valves = self.store.valves
+        self._reset_under(valves, valves.operation_lease(), VALVES)
+
+    def _reset_under(self, store, lease, outputs=None):
+        with lease:
             self._check_admission()
             with self.open_board(self.serial) as daq:
                 self.opened_serials.add(self.serial)
-                record = self._begin("reset_outputs", None)
-                acknowledged = self._reset(daq)
+                record = self._begin(store, "reset_outputs", None)
+                acknowledged = self._reset(daq, outputs)
             self._finish(*record, acknowledged)
 
     def hold(self, output, write):
         if self._hold is None or self.active != output:
             with ExitStack() as lease, ExitStack() as board:
-                lease.enter_context(self.store.operation_lease())
+                shared = output in VALVES
+                store = self.store.valves if shared else self.store
+                lease.enter_context(store.operation_lease() if shared else self._station_lease())
                 self._check_admission()
                 daq = board.enter_context(self.open_board(self.serial))
                 self.opened_serials.add(self.serial)
-                record = self._begin("hold_output", output)
+                record = self._begin(store, "hold_output", output)
                 self._hold = (lease.pop_all(), board.pop_all(), record, daq)
             self.active = output
         else:
@@ -126,8 +169,12 @@ class OutputSession:
             self._finish(*record, acknowledged)
 
     def recover(self, state, *, closing=False):
-        with self.store.operation_lease():
-            pending = describe_pending(APP_ID, self.store)
+        valves = self.store.valves
+        saved = valves.pending()
+        shared = saved is not None and saved["token"] == state["token"]
+        store = valves if shared else self.store
+        with store.operation_lease() if shared else self._station_lease():
+            pending = describe_pending(APP_ID, store)
             current = pending.state
             if pending.kind != "own" or current["token"] != state["token"]:
                 raise HardwareSafetyError("The unfinished operation changed. Check its status and retry.")
@@ -141,5 +188,5 @@ class OutputSession:
                 raise HardwareSafetyError("No session connection to this USB-234. Use Recover now.")
             with self.open_board(serial) as daq:
                 self.opened_serials.add(serial)
-                acknowledged = self._reset(daq)
-            self._finish(current["token"], current["profile"], plan, acknowledged)
+                acknowledged = self._reset(daq, VALVES if shared else None)
+            self._finish(store, current["token"], current["profile"], plan, acknowledged)
