@@ -7,8 +7,8 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from rapid_main.dac import DacChannelConfig, DacCommandPlanner
-from rapid_main.glass_theme import TOKENS, apply_main_glass_theme, set_semantic_status
+from rapidpy_common.dac import DacChannelConfig, DacCommandPlanner
+from rapidpy_common.glass_theme import TOKENS, apply_main_glass_theme, set_semantic_status
 from rapidpy_common.hardware_safety import HardwareSafetyStore, default_safety_path
 from rapidpy_common.mcc_daq import MccDaq, MccError
 from rapidpy_common.safety_ui import CloseoutGuard, LifecycleRunner, SafetyBanner
