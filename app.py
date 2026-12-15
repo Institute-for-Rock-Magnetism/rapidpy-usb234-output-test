@@ -36,6 +36,10 @@ DIGITAL_OUTPUTS = (
     (6, 23, "Rod vacuum valve (VacuumToggleA)"),
     (7, 24, "VacuumToggleB (declared, unused)"),
 )
+# Off levels VB6 drives and holds (frmVacuum.frm, frmIRMARM.frm, TrimOnTrue=False).
+# Low on DIO1 fires the IRM and low on DIO0 connects the ARM box, so both rest high.
+# VB6 never drives DIO4 or DIO7; Off returns those to input mode.
+DIGITAL_OFF_LEVELS = {0: True, 1: True, 2: False, 3: False, 5: False, 6: False}
 ANALOG_OUTPUTS = (
     (0, 14, "ARM DC bias setpoint (ARMVoltageOut)"),
     (1, 15, "IRM charge setpoint (IRMVoltageOut)"),
@@ -447,8 +451,12 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             "<b>Digital outputs</b><br>"
             "Keep the black probe on GND and move the red probe to the selected DIO0–DIO7 terminal. "
             "Select Low, then High. Expect near 0 V for Low and about 3.3 V for High with the meter "
-            "as the only load. These buttons drive raw logic levels. Off returns the line to input "
-            "mode.<br><br>"
+            "as the only load. These buttons drive raw logic levels. Off drives the line to its VB6 off "
+            "level and holds it there: High for DIO0 and DIO1, Low for DIO2, DIO3, DIO5 and DIO6. Off "
+            "returns DIO4 and DIO7 to input mode.<br><br>"
+            "<b>IRM and ARM lines</b><br>"
+            "Low on DIO1 fires the IRM. Low on DIO0 connects the ARM box to the coil. The USB-234 powers "
+            "up with every line weakly pulled low. Keep both lines disconnected from the IRM/ARM box.<br><br>"
             "<b>Analog outputs</b><br>"
             "Move the black probe to AGND (pin 16). Measure AOUT0 (pin 14) and AOUT1 (pin 15). "
             f"Set AOUT0 anywhere from {AOUT_MIN_V:.3f} to {AOUT_MAX_V:.3f} V and click Apply V. "
@@ -456,7 +464,8 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             "Off sets an analog channel to 0 V.<br><br>"
             "Put the probes in place before driving an output. One output stays active until you "
             "switch it off, choose another output, use Reset All, or close the test. "
-            "An off check sets both analog channels to 0 V and releases every digital line. "
+            "Changing the level of an output writes only that output. Reset All sets both analog "
+            "channels to 0 V and every digital line to its off level. "
             "Use the meter to check the physical output.<br><br>"
             "<b>Legacy MCC output assignments</b><br>"
             "The USB-234 uses the same digital bit and analog channel numbers as the old PCI board.<br><br>"
@@ -569,9 +578,10 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
             return
 
         def apply():
-            result = self._lifecycle.prepare_output()
-            if not result.ok:
-                return result
+            if self._session.active != (kind, channel):
+                result = self._lifecycle.prepare_output()
+                if not result.ok:
+                    return result
 
             def write(daq):
                 if command is not None:
@@ -589,6 +599,8 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
     def _drive_off(daq, kind: str, channel: int) -> None:
         if kind == "analog":
             outcome = daq.analog_output(channel, 0.0, BIP10VOLTS)
+        elif channel in DIGITAL_OFF_LEVELS:
+            outcome = daq.digital_output(AUXPORT, channel, DIGITAL_OFF_LEVELS[channel])
         else:
             outcome = daq.release_digital_output(AUXPORT, channel)
         if outcome is False:
@@ -611,11 +623,13 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
 
     def _reset_all(self) -> None:
         def reset():
+            holding = self._session.is_holding()
             own_selected = describe_pending(APP_ID, self._session.store)
             result = self._lifecycle.prepare_output()
             if not result.ok:
                 return result
-            if (own_selected.kind != "own"
+            # Ending a hold switches off one output; recovery switches off all of them.
+            if (holding or own_selected.kind != "own"
                     or own_selected.state["plan"].get("board_serial") != self._session.serial):
                 self._session.reset_selected()
             return OFF_CONFIRMED

@@ -56,17 +56,19 @@ class OutputSession:
         token = self.store.begin("station_diagnostic", plan, profile)
         return token, profile, plan
 
-    def _reset(self, daq):
+    def _reset(self, daq, outputs=None):
+        """Send the off command to the given outputs, or to every output."""
+        if outputs is None:
+            outputs = [(kind, channel) for kind, channels in self.channel_map.items() for channel, _pin in channels]
         acknowledged, errors = [], []
-        for kind, channels in self.channel_map.items():
-            for channel, _pin in channels:
-                name = f"AOUT{channel}" if kind == "analog" else f"DIO{channel}"
-                try:
-                    self.write_off(daq, kind, channel)
-                except Exception as exc:
-                    errors.append(f"{name}: {exc}")
-                else:
-                    acknowledged.append(name)
+        for kind, channel in outputs:
+            name = f"AOUT{channel}" if kind == "analog" else f"DIO{channel}"
+            try:
+                self.write_off(daq, kind, channel)
+            except Exception as exc:
+                errors.append(f"{name}: {exc}")
+            else:
+                acknowledged.append(name)
         if errors:
             raise HardwareSafetyError(
                 f"Off commands failed on {', '.join(errors)}. Reconnect the board and retry. No physical readback."
@@ -86,14 +88,19 @@ class OutputSession:
             self._finish(*record, acknowledged)
 
     def hold(self, output, write):
-        with ExitStack() as lease, ExitStack() as board:
-            lease.enter_context(self.store.operation_lease())
-            self._check_admission()
-            daq = board.enter_context(self.open_board(self.serial))
-            self.opened_serials.add(self.serial)
-            record = self._begin("hold_output", output)
-            self._hold = (lease.pop_all(), board.pop_all(), record, daq)
-        self.active = output
+        if self._hold is None or self.active != output:
+            with ExitStack() as lease, ExitStack() as board:
+                lease.enter_context(self.store.operation_lease())
+                self._check_admission()
+                daq = board.enter_context(self.open_board(self.serial))
+                self.opened_serials.add(self.serial)
+                record = self._begin("hold_output", output)
+                self._hold = (lease.pop_all(), board.pop_all(), record, daq)
+            self.active = output
+        else:
+            # A new level on the same output is one write, as in VB6. Releasing
+            # the line between levels can make a valve or relay chatter.
+            daq = self._hold[3]
         try:
             return write(daq)
         except Exception as exc:
@@ -108,13 +115,14 @@ class OutputSession:
 
     def release(self):
         lease, board, record, daq = self._hold
+        output = self.active
         # On failure, yield the live resources and leave the saved operation
         # pending so a retry can reconnect to the original board.
         self._hold = None
         self.active = None
         with lease:
             with board:
-                acknowledged = self._reset(daq)
+                acknowledged = self._reset(daq, [output])
             self._finish(*record, acknowledged)
 
     def recover(self, state, *, closing=False):
