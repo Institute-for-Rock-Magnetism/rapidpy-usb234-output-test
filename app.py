@@ -255,7 +255,12 @@ def show_output_test(parent: QtWidgets.QWidget | None = None, *, serial: str | N
         dialog = Usb234OutputTestDialog(selected, None, parent, store=store, open_board=open_board)
         # The standalone tester needs a top-level event loop for aboutToQuit.
         if parent is None:
+            from rapidpy_common.updates import start_module_updates
+            from . import __version__
+
             dialog.show()
+            start_module_updates(dialog, APP_ID, "RapidPy USB-234 Output Test", __version__,
+                                 layout=dialog.header_row)
         try:
             exec_with_closeout(dialog, modal=parent is not None)
         finally:
@@ -326,6 +331,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         header_text.addWidget(identity)
         header.addWidget(mark)
         header.addLayout(header_text, 1)
+        self.header_row = header
         layout.addLayout(header)
         self._banner = SafetyBanner(self)
         self._banner.label.setWordWrap(True)
