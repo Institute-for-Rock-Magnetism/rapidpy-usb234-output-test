@@ -279,6 +279,10 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
 
         interlock = QtWidgets.QFrame()
         interlock.setObjectName("benchInterlock")
+        interlock.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Maximum,
+        )
         interlock_layout = QtWidgets.QHBoxLayout(interlock)
         interlock_layout.setContentsMargins(10, 5, 10, 5)
         self._armed = QtWidgets.QCheckBox("Lab harness disconnected. Only the meter is connected.")
@@ -288,6 +292,10 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
 
         panel = QtWidgets.QFrame()
         panel.setObjectName("benchOutputs")
+        panel.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Maximum,
+        )
         outputs = QtWidgets.QGridLayout(panel)
         outputs.setContentsMargins(10, 7, 10, 8)
         outputs.setHorizontalSpacing(8)
@@ -336,6 +344,10 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
 
         self._status = QtWidgets.QLabel()
         self._status.setObjectName("benchStatus")
+        self._status.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Maximum,
+        )
         self._status.setWordWrap(True)
         self._status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self._set_status("Confirm the harness is disconnected to initialize all outputs.")
@@ -350,6 +362,7 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         for button in (guide_button, close_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
+        layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         self._closeout = _BenchCloseoutGuard(self, self._lifecycle, banner=self._banner)
         self._update_controls()
         self._armed.setFocus()
