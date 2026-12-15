@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -151,6 +151,14 @@ def _bench_dialog_lock(serial: str):
         lock.unlock()
 
 
+def _find_board(serial: str):
+    ul, board_in_use, devices = _mcc_devices()
+    matches = [device for device in devices if device.unique_id.upper() == serial]
+    if len(matches) != 1:
+        raise MccError(f"Reconnect the original USB-234 board, serial {serial}.")
+    return ul, matches[0], board_in_use
+
+
 def _mcc_devices():
     try:
         from mcculw import ul
@@ -166,6 +174,43 @@ def _mcc_devices():
     except ul.ULError as exc:
         raise MccError(str(exc)) from exc
     return ul, ErrorCode.BOARDNUMINUSE, devices
+
+
+class _BoardConnection:
+    """Keep the selected USB-234 registered from its first use until the test closes.
+
+    VB6 writes to a board that stays registered. Registering it again for each
+    command can return its outputs to input mode, which pulses the driven lines
+    and can switch whatever is wired to them.
+    """
+
+    def __init__(self, serial: str | None):
+        self._serial = serial
+        self._registration: ExitStack | None = None
+        self._board = -1
+
+    @contextmanager
+    def open(self):
+        try:
+            if self._registration is None:
+                ul, device, board_in_use = _find_board(self._serial)
+                with ExitStack() as registration:
+                    self._board = registration.enter_context(_registered_device(ul, device, board_in_use)).board
+                    self._registration = registration.pop_all()
+            # A new MccDaq sets each bit to output again before its first write,
+            # as VB6 does, so a board that was replugged is still driven.
+            yield MccDaq(self._board)
+        except Exception:
+            # Register again on the next command. The board may have been unplugged.
+            self.close()
+            raise
+
+    def close(self) -> None:
+        registration, self._registration = self._registration, None
+        if registration is not None:
+            # A missing board cannot be released. Keep the error that led here.
+            with suppress(Exception):
+                registration.close()
 
 
 def show_output_test(parent: QtWidgets.QWidget | None = None, *, serial: str | None = None) -> None:
@@ -192,14 +237,17 @@ def show_output_test(parent: QtWidgets.QWidget | None = None, *, serial: str | N
     if selected and (not selected.isascii() or not selected.isalnum()):
         raise MccError("Enter a valid USB-234 board serial.")
 
+    connection = _BoardConnection(selected)
+
     @contextmanager
     def open_board(original):
-        with (nullcontext() if original == selected else _bench_dialog_lock(original)):
-            ul, board_in_use, devices = _mcc_devices()
-            matches = [device for device in devices if device.unique_id.upper() == original]
-            if len(matches) != 1:
-                raise MccError(f"Reconnect the original USB-234 board, serial {original}.")
-            with _registered_device(ul, matches[0], board_in_use) as daq:
+        if original == selected:
+            with connection.open() as daq:
+                yield daq
+            return
+        with _bench_dialog_lock(original):
+            ul, device, board_in_use = _find_board(original)
+            with _registered_device(ul, device, board_in_use) as daq:
                 yield daq
 
     with (_bench_dialog_lock(selected) if selected else nullcontext()):
@@ -208,7 +256,10 @@ def show_output_test(parent: QtWidgets.QWidget | None = None, *, serial: str | N
         # The standalone tester needs a top-level event loop for aboutToQuit.
         if parent is None:
             dialog.show()
-        exec_with_closeout(dialog, modal=parent is not None)
+        try:
+            exec_with_closeout(dialog, modal=parent is not None)
+        finally:
+            connection.close()
 
 
 class Usb234OutputTestDialog(QtWidgets.QDialog):
