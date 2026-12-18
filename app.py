@@ -276,7 +276,6 @@ class Usb234OutputTestDialog(QtWidgets.QDialog):
         icon = load_app_icon(ICON_NAME, ASSETS)
         self.setWindowIcon(icon)
         self.setObjectName("glassDialog")
-        self.setMinimumWidth(575)
         self.setStyleSheet(BENCH_STYLE)
         self._planner = DacCommandPlanner([
             DacChannelConfig(channel, f"AOUT{channel}", AOUT_MIN_V, AOUT_MAX_V)
